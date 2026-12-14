@@ -1,0 +1,93 @@
+name: cuxxfilt-13.5.76-research
+on:
+  push:
+    branches: [nvidia-cuxxfilt-research-20261214]
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Acquire and authenticate NVIDIA package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p work/root work/out
+          trap 'rc=$?; printf "acquire failure rc=%s line=%s\n" "$rc" "$LINENO" > work/out/acquire-failure.txt; exit "$rc"' ERR
+          BASE='https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64'
+          DEB='cuda-cuxxfilt-13-5_13.5.76-1_amd64.deb'
+          curl -fL --retry 4 --retry-all-errors --connect-timeout 20 -o "work/$DEB" "$BASE/$DEB"
+          curl -fL --retry 4 --retry-all-errors --connect-timeout 20 -o work/Packages.gz "$BASE/Packages.gz"
+          python3 - <<'PY'
+          import gzip,hashlib,json,pathlib
+          n='cuda-cuxxfilt-13-5_13.5.76-1_amd64.deb'; p=pathlib.Path('work')/n
+          blocks=gzip.open('work/Packages.gz','rt',encoding='utf-8',errors='replace').read().split('\n\n')
+          hits=[]
+          for b in blocks:
+              f={}
+              for line in b.splitlines():
+                  if ': ' in line:
+                      k,v=line.split(': ',1); f[k]=v
+              filename=f.get('Filename','')
+              if filename.endswith('/'+n) or filename in {n, './'+n}: hits.append(f)
+          if len(hits)!=1: raise SystemExit(f'expected one repository stanza, got {len(hits)}')
+          f=hits[0]; actual=hashlib.sha256(p.read_bytes()).hexdigest(); expected=f.get('SHA256')
+          if actual!=expected: raise SystemExit(f'SHA256 mismatch actual={actual} expected={expected}')
+          if f.get('Package')!='cuda-cuxxfilt-13-5' or f.get('Version')!='13.5.76-1': raise SystemExit(f'unexpected metadata {f}')
+          out={'source_base':'https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64','filename':n,'package':f.get('Package'),'version':f.get('Version'),'architecture':f.get('Architecture'),'repository_sha256':expected,'actual_sha256':actual,'size':p.stat().st_size,'repository_filename':f.get('Filename')}
+          pathlib.Path('work/out/package-authentication.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+          dpkg-deb -I "work/$DEB" > work/out/dpkg-control.txt
+          dpkg-deb -x "work/$DEB" work/root
+          cp "work/$DEB" work/out/
+
+      - name: Bind exact released binary
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'rc=$?; printf "bind failure rc=%s line=%s\n" "$rc" "$LINENO" > work/out/bind-failure.txt; exit "$rc"' ERR
+          BIN="$(find work/root -type f \( -name 'cu++filt' -o -name 'cuxxfilt' \) -perm -u+x -print -quit)"
+          test -n "$BIN" || { find work/root -type f -printf '%m %s %p\n' > work/out/extracted-files.txt; exit 1; }
+          printf '%s\n' "$BIN" > work/out/binary-path.txt
+          { echo "binary=$BIN"; sha256sum "$BIN"; file "$BIN"; echo '--- version ---'; "$BIN" --version 2>&1 || true; echo '--- help ---'; "$BIN" --help 2>&1 || true; echo '--- ELF notes ---'; readelf -n "$BIN" 2>&1 || true; echo '--- dependencies ---'; ldd "$BIN" 2>&1 || true; echo '--- program headers ---'; readelf -W -l "$BIN" 2>&1 || true; } | tee work/out/binary-metadata.txt
+          cp "$BIN" work/out/cuxxfilt-13.5.76.bin
+
+      - name: Run bounded grammar-aware parser campaign
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'rc=$?; printf "campaign failure rc=%s line=%s\n" "$rc" "$LINENO" > work/out/campaign-failure.txt; exit "$rc"' ERR
+          BIN="$(cat work/out/binary-path.txt)"
+          python3 research/cuxxfilt_harness.py "$BIN" work/out/fuzz | tee work/out/campaign-summary.stdout
+          cp research/cuxxfilt_harness.py work/out/harness.py
+
+      - name: Capture controls and manifest
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          mkdir -p work/out
+          if test -s work/out/binary-path.txt; then
+            BIN="$(cat work/out/binary-path.txt)"
+            printf '_Z3foov\n_ZN3foo3barEi\nnot_mangled\n' | "$BIN" > work/out/stdin-batch.stdout 2> work/out/stdin-batch.stderr || true
+            if command -v strace >/dev/null 2>&1; then
+              strace -ff -qq -s 256 -e trace=%file,%network,%process -o work/out/strace-control "$BIN" _ZN3foo3barEi > work/out/strace.stdout 2> work/out/strace.stderr || true
+            else
+              echo 'strace unavailable' > work/out/strace-unavailable.txt
+            fi
+          fi
+          { echo '--- files ---'; find work -maxdepth 5 -type f -printf '%s %p\n' | sort; echo '--- kernel ---'; uname -a; echo '--- os ---'; cat /etc/os-release; echo '--- generated UTC ---'; date -u --iso-8601=seconds; } > work/out/environment.txt
+          (cd work/out && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256)
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuxxfilt-13.5.76-evidence
+          path: work/out
+          if-no-files-found: error
+          retention-days: 7
