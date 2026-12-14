@@ -1,0 +1,44 @@
+name: nsys-2026.6.1-nixl-c17
+on:
+  push:
+    branches: [nvidia-nsys-nixl-c17-resume-20261214]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run authenticated bounded C17 probe
+        id: probe
+        shell: bash
+        run: |
+          set -o pipefail
+          chmod +x research/nsys_nixl_c17_probe.sh
+          research/nsys_nixl_c17_probe.sh work/out work 2>&1 | tee work/probe-console.txt
+
+      - name: Preserve console and finalize partial manifest
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p work/out
+          if test -f work/probe-console.txt; then cp work/probe-console.txt work/out/; fi
+          {
+            echo "workflow_job_status=${{ job.status }}"
+            echo "probe_step_outcome=${{ steps.probe.outcome }}"
+            echo "commit=${{ github.sha }}"
+            echo "run_id=${{ github.run_id }}"
+            date -u --iso-8601=ns
+          } > work/out/workflow-status.txt
+          (cd work/out && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 -r sha256sum > MANIFEST.sha256)
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsys-2026.6.1-nixl-c17-evidence
+          path: work/out
+          if-no-files-found: error
+          retention-days: 7
